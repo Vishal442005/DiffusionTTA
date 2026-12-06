@@ -1,0 +1,17 @@
+\begin{table*}[t]
+\centering
+\caption{Zero-Calibration Benchmark & Statistical Comparison Across PhysioNet ($N=106$), BCI IV-2a ($N=9$), and BCI IV-2b ($N=9$).}
+\label{tab:main_benchmark}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Method} & \textbf{PhysioNet ($N=106$)} & \textbf{BCI IV-2a ($N=9$)} & \textbf{BCI IV-2b ($N=9$)} \\
+\midrule
+Raw Unaligned & 53.56 $\pm$ 15.16 & 48.42 $\pm$ 12.44 & 71.94 $\pm$ 8.38 \\
+EA Only (He \& Wu, 2020) & 54.56 $\pm$ 14.45 & 52.24 $\pm$ 10.95 & 72.18 $\pm$ 7.63 \\
+TENT (Gradient TTA) & 55.77 $\pm$ 15.65 & 55.17 $\pm$ 10.09 & 73.74 $\pm$ 9.05 \\
+EA + RS-LDM & 54.74 $\pm$ 14.46 & 52.22 $\pm$ 10.75 & 72.26 $\pm$ 7.95 \\
+EA + RS-LDM + Uniform BFT & 55.65 $\pm$ 15.31 & 54.17 $\pm$ 11.13 & 74.11 $\pm$ 8.86 \\
+\textbf{Proposed (EA + RS-LDM + Learned BFT)} & 55.73 $\pm$ 15.43 & 54.01 $\pm$ 11.23 & 74.27 $\pm$ 8.81 \\
+\bottomrule
+\end{tabular}
+\end{table*}

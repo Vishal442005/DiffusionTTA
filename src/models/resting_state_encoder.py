@@ -1,9 +1,15 @@
 """
-Resting-State Spatial-Spectral Variational Autoencoder (VAE).
+Riemannian Tangent-Space Resting-State Encoder (Volume-Conduction Coupled)
+==========================================================================
+Maps 30s passive resting-state EEG (C x T_rest) into a compact subject manifold
+embedding z_rest in R^d that captures:
+1. Subject-specific cortical volume-conduction covariance on the SPD manifold S_++^C
+   via Ledoit-Wolf shrinkage and Riemannian tangent-space alignment around the
+   training-cohort Frechet mean Sigma_ref.
+2. Multi-band log-power spectral density (delta, theta, alpha/mu, beta, gamma)
+   and Individual Alpha Peak Frequency (IAF).
 
-Encodes 30s of passive resting-state EEG into a compact subject-style vector s in R^d.
-Captures individual skull attenuation, electrode impedance patterns, and individual alpha
-peak frequency (IAF) to condition the latent diffusion model.
+Supports arbitrary montages (C=64 PhysioNet, C=22 BCI IV-2a, C=3 BCI IV-2b).
 """
 
 from __future__ import annotations
@@ -17,10 +23,7 @@ import torch.nn.functional as F
 
 
 class SpectralFeatureExtractor(nn.Module):
-    """
-    Extracts multi-band power spectral densities and individual alpha peak features (IAF)
-    from resting-state EEG using differentiable FFT operations.
-    """
+    """Differentiable multi-band log-PSD and Individual Alpha Peak Frequency (IAF) extractor."""
 
     def __init__(
         self,
@@ -36,75 +39,89 @@ class SpectralFeatureExtractor(nn.Module):
             "theta": (4.0, 8.0),
             "alpha": (8.0, 13.0),
             "beta": (13.0, 30.0),
-            "gamma": (30.0, 45.0),
+            "gamma": (30.0, 40.0),
         }
         self.num_bands = len(self.bands)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Extract band power from resting EEG.
-
-        Args:
-            x: Tensor of shape (B, C, T)
-
-        Returns:
-            band_powers: Tensor of shape (B, C, num_bands)
-        """
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         B, C, T = x.shape
-        # Real FFT along time dimension
         fft_vals = torch.fft.rfft(x, dim=-1)
-        psd = (torch.abs(fft_vals) ** 2) / T  # (B, C, T_freq)
+        psd = (torch.abs(fft_vals) ** 2) / float(T)
         freqs = torch.fft.rfftfreq(T, d=1.0 / self.sfreq).to(x.device)
 
         band_powers = []
         for low, high in self.bands.values():
             mask = (freqs >= low) & (freqs < high)
             if mask.sum() > 0:
-                # Mean power in band, log-transformed for scale stabilization
                 p = torch.log(torch.mean(psd[:, :, mask], dim=-1) + 1e-8)
             else:
                 p = torch.zeros(B, C, device=x.device)
             band_powers.append(p)
 
-        # Shape: (B, C, num_bands)
-        return torch.stack(band_powers, dim=-1)
+        # Soft IAF estimate in [7.5, 13.5] Hz
+        alpha_mask = (freqs >= 7.5) & (freqs <= 13.5)
+        if alpha_mask.sum() > 0:
+            alpha_psd = psd[:, :, alpha_mask].mean(dim=1)  # (B, F_alpha)
+            alpha_freqs = freqs[alpha_mask].unsqueeze(0)
+            weights = F.softmax(alpha_psd / (alpha_psd.mean(dim=-1, keepdim=True) + 1e-8), dim=-1)
+            iaf = (weights * alpha_freqs).sum(dim=-1, keepdim=True) / 13.5  # normalized ~ [0.55, 1.0]
+        else:
+            iaf = torch.full((B, 1), 10.0 / 13.5, device=x.device)
+
+        return torch.stack(band_powers, dim=-1), iaf  # (B, C, num_bands), (B, 1)
 
 
-class SpatialCovarianceExtractor(nn.Module):
+class RiemannianCovarianceExtractor(nn.Module):
     """
-    Extracts normalized spatial covariance matrices capturing inter-electrode volume conduction
-    and individual skull attenuation profiles.
+    Computes Ledoit-Wolf shrinkage-regularized SPD spatial covariance matrices
+    and projects them to the tangent space of the cohort Frechet mean Sigma_ref.
     """
 
-    def __init__(self, n_channels: int = 64) -> None:
+    def __init__(self, n_channels: int = 64, shrinkage: float = 0.05) -> None:
         super().__init__()
         self.n_channels = n_channels
+        self.shrinkage = shrinkage
+        self.register_buffer("ref_inv_sqrt", torch.eye(n_channels, dtype=torch.float32))
+        self.register_buffer("triu_row", torch.triu_indices(n_channels, n_channels, offset=0)[0])
+        self.register_buffer("triu_col", torch.triu_indices(n_channels, n_channels, offset=0)[1])
+        self.tangent_dim = n_channels * (n_channels + 1) // 2
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Compute spatial covariance matrix.
+    @torch.no_grad()
+    def fit_reference_mean(self, X_rest: torch.Tensor) -> None:
+        """Fit Log-Euclidean Frechet mean Sigma_ref^(-1/2) on source-cohort resting EEG only."""
+        covs = self.compute_spd_cov(X_rest).double()
+        eigvals, eigvecs = torch.linalg.eigh(covs)
+        eigvals = torch.clamp(eigvals, min=1e-6)
+        log_covs = torch.einsum("bij,bj,bkj->bik", eigvecs, torch.log(eigvals), eigvecs)
+        mean_log = log_covs.mean(dim=0)
+        m_vals, m_vecs = torch.linalg.eigh(mean_log)
+        inv_sqrt = m_vecs @ torch.diag(torch.exp(-0.5 * m_vals)) @ m_vecs.T
+        self.ref_inv_sqrt.copy_(inv_sqrt.float())
 
-        Args:
-            x: Tensor of shape (B, C, T)
-
-        Returns:
-            cov: Normalized covariance matrix of shape (B, C, C)
-        """
+    def compute_spd_cov(self, x: torch.Tensor) -> torch.Tensor:
         B, C, T = x.shape
-        x_centered = x - torch.mean(x, dim=-1, keepdim=True)
-        cov = torch.bmm(x_centered, x_centered.transpose(1, 2)) / (T - 1)
-        # Trace normalization for scale invariance
-        trace = torch.diagonal(cov, dim1=1, dim2=2).sum(-1, keepdim=True).unsqueeze(-1) + 1e-6
-        cov_norm = cov / trace
-        return cov_norm
+        x_c = x - x.mean(dim=-1, keepdim=True)
+        cov = torch.bmm(x_c, x_c.transpose(1, 2)) / float(max(1, T - 1))
+        tr = torch.diagonal(cov, dim1=1, dim2=2).sum(-1, keepdim=True).unsqueeze(-1) + 1e-8
+        cov_norm = (cov / tr) * float(C)
+        eye = torch.eye(C, device=x.device, dtype=x.dtype).unsqueeze(0)
+        return (1.0 - self.shrinkage) * cov_norm + self.shrinkage * eye
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        cov = self.compute_spd_cov(x)  # (B, C, C)
+        ref = self.ref_inv_sqrt.unsqueeze(0)
+        whitened = ref @ cov @ ref
+        whitened = 0.5 * (whitened + whitened.transpose(1, 2))
+        eigvals, eigvecs = torch.linalg.eigh(whitened.float())
+        eigvals = torch.clamp(eigvals, min=1e-5)
+        logm = torch.einsum("bij,bj,bkj->bik", eigvecs, torch.log(eigvals), eigvecs)
+        tangent_vec = logm[:, self.triu_row, self.triu_col]  # (B, C*(C+1)/2)
+        return tangent_vec, cov
 
 
 class RestingStateEncoder(nn.Module):
     """
-    Spatial-Spectral Variational Autoencoder (VAE) for resting-state EEG.
-
-    Compresses 30s passive resting-state EEG (shape: B x 64 x 4800) into a subject-style
-    embedding vector s in R^d.
+    Riemannian Tangent-Space + Spectral VAE mapping passive resting EEG into z_rest in R^d.
     """
 
     def __init__(
@@ -113,8 +130,8 @@ class RestingStateEncoder(nn.Module):
         latent_dim: int = 64,
         sfreq: float = 160.0,
         spatial_hidden_dim: int = 128,
-        spectral_hidden_dim: int = 128,
-        fusion_hidden_dim: int = 256,
+        spectral_hidden_dim: int = 64,
+        fusion_hidden_dim: int = 128,
         kl_weight: float = 1e-4,
     ) -> None:
         super().__init__()
@@ -123,180 +140,87 @@ class RestingStateEncoder(nn.Module):
         self.sfreq = sfreq
         self.kl_weight = float(kl_weight)
 
-        # Extractors
         self.spectral_extractor = SpectralFeatureExtractor(sfreq=sfreq, n_channels=in_channels)
-        self.spatial_extractor = SpatialCovarianceExtractor(n_channels=in_channels)
+        self.riemann_extractor = RiemannianCovarianceExtractor(n_channels=in_channels)
         self.num_bands = self.spectral_extractor.num_bands
+        tangent_dim = self.riemann_extractor.tangent_dim
 
-        # Spatial Encoder: processes C x C covariance matrix
         self.spatial_encoder = nn.Sequential(
-            nn.Conv2d(1, 32, kernel_size=3, padding=1),
-            nn.BatchNorm2d(32),
+            nn.Linear(tangent_dim, spatial_hidden_dim),
+            nn.LayerNorm(spatial_hidden_dim),
             nn.GELU(),
-            nn.AdaptiveAvgPool2d((16, 16)),
-            nn.Conv2d(32, 64, kernel_size=3, padding=1),
-            nn.BatchNorm2d(64),
-            nn.GELU(),
-            nn.Flatten(),
-            nn.Linear(64 * 16 * 16, spatial_hidden_dim),
+            nn.Linear(spatial_hidden_dim, spatial_hidden_dim),
             nn.LayerNorm(spatial_hidden_dim),
             nn.GELU(),
         )
 
-        # Spectral Encoder: processes (C x num_bands) spectral profile
         self.spectral_encoder = nn.Sequential(
-            nn.Linear(in_channels * self.num_bands, spectral_hidden_dim),
-            nn.LayerNorm(spectral_hidden_dim),
-            nn.GELU(),
-            nn.Linear(spectral_hidden_dim, spectral_hidden_dim),
+            nn.Linear(in_channels * self.num_bands + 1, spectral_hidden_dim),
             nn.LayerNorm(spectral_hidden_dim),
             nn.GELU(),
         )
 
-        # Fusion & Bottleneck
         self.fusion = nn.Sequential(
             nn.Linear(spatial_hidden_dim + spectral_hidden_dim, fusion_hidden_dim),
             nn.LayerNorm(fusion_hidden_dim),
             nn.GELU(),
         )
-
         self.fc_mu = nn.Linear(fusion_hidden_dim, latent_dim)
         self.fc_logvar = nn.Linear(fusion_hidden_dim, latent_dim)
 
-        # Decoders for self-supervised VAE reconstruction
+        # Decoders for self-supervised reconstruction of tangent vector & spectral profile
         self.decoder_fusion = nn.Sequential(
             nn.Linear(latent_dim, fusion_hidden_dim),
             nn.LayerNorm(fusion_hidden_dim),
             nn.GELU(),
         )
+        self.tangent_decoder = nn.Linear(fusion_hidden_dim, tangent_dim)
+        self.spectral_decoder = nn.Linear(fusion_hidden_dim, in_channels * self.num_bands)
 
-        # Spatial Decoder (reconstructs C x C normalized covariance)
-        self.spatial_decoder = nn.Sequential(
-            nn.Linear(fusion_hidden_dim, 64 * 16 * 16),
-            nn.GELU(),
-            nn.Unflatten(1, (64, 16, 16)),
-            nn.ConvTranspose2d(64, 32, kernel_size=4, stride=2, padding=1),  # (32, 32, 32)
-            nn.GELU(),
-            nn.ConvTranspose2d(32, 1, kernel_size=4, stride=2, padding=1),   # (1, 64, 64)
-        )
-
-        # Spectral Decoder (reconstructs C x num_bands power profile)
-        self.spectral_decoder = nn.Sequential(
-            nn.Linear(fusion_hidden_dim, spectral_hidden_dim),
-            nn.GELU(),
-            nn.Linear(spectral_hidden_dim, in_channels * self.num_bands),
-            nn.Unflatten(1, (in_channels, self.num_bands)),
-        )
+    @torch.no_grad()
+    def fit_reference(self, X_rest: torch.Tensor) -> None:
+        self.riemann_extractor.fit_reference_mean(X_rest)
 
     def encode(self, x: torch.Tensor, sample: bool = False) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Encode resting EEG to latent subject-style vector.
-
-        Args:
-            x: EEG tensor (B, C, T)
-            sample: If True, sample from q(s|x); if False, return mean mu.
-
-        Returns:
-            s: Latent subject style vector (B, latent_dim)
-            mu: Mean vector (B, latent_dim)
-            logvar: Log-variance vector (B, latent_dim)
-        """
-        # 1. Spatial Covariance
-        cov = self.spatial_extractor(x).unsqueeze(1)  # (B, 1, C, C)
-        h_spatial = self.spatial_encoder(cov)          # (B, spatial_hidden_dim)
-
-        # 2. Spectral Power
-        spec = self.spectral_extractor(x)              # (B, C, num_bands)
-        spec_flat = spec.flatten(start_dim=1)
-        h_spectral = self.spectral_encoder(spec_flat)  # (B, spectral_hidden_dim)
-
-        # 3. Fusion & VAE Bottleneck
+        tangent_vec, _ = self.riemann_extractor(x)
+        spec, iaf = self.spectral_extractor(x)
+        h_spatial = self.spatial_encoder(tangent_vec)
+        h_spectral = self.spectral_encoder(torch.cat([spec.flatten(1), iaf], dim=-1))
         h = self.fusion(torch.cat([h_spatial, h_spectral], dim=-1))
         mu = self.fc_mu(h)
-        logvar = torch.clamp(self.fc_logvar(h), min=-10.0, max=10.0)
+        logvar = torch.clamp(self.fc_logvar(h), min=-8.0, max=8.0)
 
         if sample or self.training:
             std = torch.exp(0.5 * logvar)
-            eps = torch.randn_like(std)
-            s = mu + eps * std
+            s = mu + torch.randn_like(std) * std
         else:
             s = mu
-
         return s, mu, logvar
 
     def decode(self, s: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Decode subject-style vector into reconstructed spatial covariance and spectral profile.
-
-        Args:
-            s: Subject style vector (B, latent_dim)
-
-        Returns:
-            recon_cov: Reconstructed covariance (B, C, C)
-            recon_spec: Reconstructed spectral profile (B, C, num_bands)
-        """
         h_dec = self.decoder_fusion(s)
-        recon_cov = self.spatial_decoder(h_dec).squeeze(1)  # (B, C, C)
-        # Symmetrize reconstructed covariance
-        recon_cov = 0.5 * (recon_cov + recon_cov.transpose(1, 2))
-        recon_spec = self.spectral_decoder(h_dec)           # (B, C, num_bands)
-        return recon_cov, recon_spec
+        recon_tangent = self.tangent_decoder(h_dec)
+        recon_spec = self.spectral_decoder(h_dec).view(-1, self.in_channels, self.num_bands)
+        return recon_tangent, recon_spec
 
-    def forward(
-        self,
-        x: torch.Tensor,
-    ) -> Dict[str, torch.Tensor]:
-        """
-        Forward pass with autoencoder reconstruction.
-
-        Args:
-            x: Resting EEG tensor (B, C, T)
-
-        Returns:
-            Dict containing:
-                - 's': Subject style vector (B, latent_dim)
-                - 'mu': Latent mean
-                - 'logvar': Latent log-variance
-                - 'recon_cov': Reconstructed spatial covariance
-                - 'recon_spec': Reconstructed spectral power profile
-                - 'target_cov': Target spatial covariance
-                - 'target_spec': Target spectral power profile
-        """
+    def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        tangent_vec, _ = self.riemann_extractor(x)
+        spec, _ = self.spectral_extractor(x)
         s, mu, logvar = self.encode(x, sample=self.training)
-        recon_cov, recon_spec = self.decode(s)
-
-        target_cov = self.spatial_extractor(x)
-        target_spec = self.spectral_extractor(x)
-
+        recon_tangent, recon_spec = self.decode(s)
         return {
             "s": s,
             "mu": mu,
             "logvar": logvar,
-            "recon_cov": recon_cov,
+            "target_tangent": tangent_vec,
+            "target_spec": spec,
+            "recon_tangent": recon_tangent,
             "recon_spec": recon_spec,
-            "target_cov": target_cov,
-            "target_spec": target_spec,
         }
 
-    def compute_loss(self, outputs: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-        """
-        Compute total VAE loss: Spatial MSE + Spectral MSE + KL Divergence.
-        """
-        recon_cov_loss = F.mse_loss(outputs["recon_cov"], outputs["target_cov"])
-        recon_spec_loss = F.mse_loss(outputs["recon_spec"], outputs["target_spec"])
-        recon_loss = recon_cov_loss + recon_spec_loss
-
-        # KL divergence: -0.5 * sum(1 + logvar - mu^2 - exp(logvar))
-        mu = outputs["mu"]
-        logvar = outputs["logvar"]
-        kl_loss = -0.5 * torch.mean(torch.sum(1 + logvar - mu.pow(2) - logvar.exp(), dim=-1))
-
-        total_loss = recon_loss + self.kl_weight * kl_loss
-
-        return {
-            "loss": total_loss,
-            "recon_loss": recon_loss,
-            "cov_loss": recon_cov_loss,
-            "spec_loss": recon_spec_loss,
-            "kl_loss": kl_loss,
-        }
+    def compute_loss(self, out: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        loss_tan = F.mse_loss(out["recon_tangent"], out["target_tangent"])
+        loss_spec = F.mse_loss(out["recon_spec"], out["target_spec"])
+        kl = -0.5 * torch.mean(1 + out["logvar"] - out["mu"].pow(2) - out["logvar"].exp())
+        total = loss_tan + loss_spec + self.kl_weight * kl
+        return {"loss": total, "loss_tangent": loss_tan, "loss_spec": loss_spec, "kl": kl}

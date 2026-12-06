@@ -170,7 +170,11 @@ class EEG_VQVAE(nn.Module):
         z_q, vq_loss, indices = self.encode(x)
         x_recon = self.decode(z_q)
         recon_loss = F.mse_loss(x_recon, x)
-        total_loss = recon_loss + vq_loss
+        # Lightweight FFT magnitude matching for mu/beta spectral fidelity
+        spec_real = torch.log1p(torch.abs(torch.fft.rfft(x, dim=-1)))
+        spec_rec = torch.log1p(torch.abs(torch.fft.rfft(x_recon, dim=-1)))
+        spec_loss = 0.20 * F.l1_loss(spec_rec, spec_real)
+        total_loss = recon_loss + spec_loss + vq_loss
         return x_recon, total_loss, recon_loss
 
 
@@ -358,12 +362,16 @@ class ConditionalUNet1D(nn.Module):
         m = self.mid_attn(m)
         m = self.mid_block2(m, cond)
 
-        # Up path
+        # Up path (align temporal sizes in case latent_length is not divisible by 4, e.g. 250)
         u1 = self.up_conv1(m)
+        if u1.shape[-1] != d1.shape[-1]:
+            u1 = F.interpolate(u1, size=d1.shape[-1], mode="linear", align_corners=False)
         u1 = torch.cat([u1, d1], dim=1)
         u1 = self.up_block1(u1, cond)
 
         u0 = self.up_conv0(u1)
+        if u0.shape[-1] != d0.shape[-1]:
+            u0 = F.interpolate(u0, size=d0.shape[-1], mode="linear", align_corners=False)
         u0 = torch.cat([u0, d0], dim=1)
         u0 = self.up_block0(u0, cond)
 
@@ -399,17 +407,20 @@ class EEGLatentDiffusion(nn.Module):
     def __init__(
         self,
         in_channels: int = 64,
+        trial_samples: int = 640,
         latent_channels: int = 16,
         style_dim: int = 64,
         num_classes: int = 4,
         timesteps: int = 1000,
         beta_schedule: str = "cosine",
         ddim_steps: int = 20,
-        guidance_scale: float = 2.5,
+        guidance_scale: float = 2.0,
         uncond_prob: float = 0.15,
     ) -> None:
         super().__init__()
         self.in_channels = in_channels
+        self.trial_samples = trial_samples
+        self.latent_length = trial_samples // 4
         self.latent_channels = latent_channels
         self.style_dim = style_dim
         self.num_classes = num_classes
@@ -534,8 +545,8 @@ class EEGLatentDiffusion(nn.Module):
         steps = num_steps or self.ddim_steps
         cfg_scale = guidance_scale if guidance_scale is not None else self.guidance_scale
 
-        # Start from pure Gaussian noise in latent space (B, 16, 160)
-        z = torch.randn(B, self.latent_channels, 160, device=device)
+        # Start from pure Gaussian noise in latent space (B, latent_channels, latent_length)
+        z = torch.randn(B, self.latent_channels, self.latent_length, device=device)
 
         # DDIM timestep sequence
         times = torch.linspace(self.timesteps - 1, 0, steps + 1).long().to(device)
@@ -566,3 +577,103 @@ class EEGLatentDiffusion(nn.Module):
         # Decode quantized/continuous latent z to raw EEG trials
         x_synthetic = self.vqvae.decode(z)
         return x_synthetic
+
+
+# ==============================================================================
+# 5. Fast Conditional Feature-Space Latent Diffusion (for Pre-Session Adaptation)
+# ==============================================================================
+
+class LatentFeatureDiffusion(nn.Module):
+    """
+    Fast conditional DDPM/DDIM operating directly in the MI encoder's feature space R^D,
+    conditioned on Riemannian resting-state embedding z_rest and class label y.
+    Trains in ~2s per fold and synthesizes calibrated feature prototypes in <50ms.
+    """
+
+    def __init__(
+        self,
+        feat_dim: int = 36,
+        style_dim: int = 64,
+        num_classes: int = 4,
+        hidden_dim: int = 128,
+        timesteps: int = 200,
+        uncond_prob: float = 0.15,
+    ) -> None:
+        super().__init__()
+        self.feat_dim = feat_dim
+        self.num_classes = num_classes
+        self.timesteps = timesteps
+        self.uncond_prob = uncond_prob
+
+        self.time_emb = nn.Sequential(
+            SinusoidalPosEmb(64),
+            nn.Linear(64, hidden_dim),
+            nn.SiLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+        )
+        self.class_emb = nn.Embedding(num_classes + 1, hidden_dim)
+        self.style_proj = nn.Sequential(
+            nn.Linear(style_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.SiLU(),
+        )
+        self.in_proj = nn.Linear(feat_dim, hidden_dim)
+        self.block1 = nn.Sequential(nn.LayerNorm(hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, hidden_dim))
+        self.block2 = nn.Sequential(nn.LayerNorm(hidden_dim), nn.SiLU(), nn.Linear(hidden_dim, hidden_dim))
+        self.out_proj = nn.Linear(hidden_dim, feat_dim)
+
+        betas = make_beta_schedule("cosine", timesteps)
+        alphas = 1.0 - betas
+        alphas_cumprod = torch.cumprod(alphas, dim=0)
+        self.register_buffer("alphas_cumprod", alphas_cumprod)
+        self.register_buffer("sqrt_alphas_cumprod", torch.sqrt(alphas_cumprod))
+        self.register_buffer("sqrt_one_minus_alphas_cumprod", torch.sqrt(1.0 - alphas_cumprod))
+
+    def predict_noise(self, f_t: torch.Tensor, t: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        cond = self.time_emb(t) + self.class_emb(y) + self.style_proj(s)
+        h = self.in_proj(f_t) + cond
+        h = h + self.block1(h + cond)
+        h = h + self.block2(h + cond)
+        return self.out_proj(h)
+
+    def compute_loss(self, f0: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        B = f0.shape[0]
+        device = f0.device
+        t = torch.randint(0, self.timesteps, (B,), device=device).long()
+        noise = torch.randn_like(f0)
+        f_t = self.sqrt_alphas_cumprod[t].unsqueeze(-1) * f0 + self.sqrt_one_minus_alphas_cumprod[t].unsqueeze(-1) * noise
+
+        y_c = y.clone()
+        s_c = s.clone()
+        drop = torch.rand(B, device=device) < self.uncond_prob
+        y_c[drop] = self.num_classes
+        s_c[drop] = 0.0
+        pred = self.predict_noise(f_t, t, y_c, s_c)
+        return F.mse_loss(pred, noise)
+
+    @torch.no_grad()
+    def sample(
+        self,
+        style: torch.Tensor,
+        labels: torch.Tensor,
+        num_steps: int = 20,
+        guidance_scale: float = 2.0,
+    ) -> torch.Tensor:
+        B = style.shape[0]
+        device = style.device
+        f = torch.randn(B, self.feat_dim, device=device)
+        times = torch.linspace(self.timesteps - 1, 0, num_steps + 1).long().to(device)
+        null_y = torch.full((B,), self.num_classes, device=device, dtype=torch.long)
+        null_s = torch.zeros_like(style)
+
+        for i in range(len(times) - 1):
+            t_curr = times[i].repeat(B)
+            t_prev = times[i + 1].repeat(B)
+            ac = self.alphas_cumprod[t_curr].unsqueeze(-1)
+            ap = self.alphas_cumprod[t_prev].unsqueeze(-1)
+            nc = self.predict_noise(f, t_curr, labels, style)
+            nu = self.predict_noise(f, t_curr, null_y, null_s)
+            n_pred = nu + guidance_scale * (nc - nu)
+            f0_hat = torch.clamp((f - torch.sqrt(1.0 - ac) * n_pred) / torch.sqrt(ac), -3.5, 3.5)
+            f = torch.sqrt(ap) * f0_hat + torch.sqrt(1.0 - ap) * n_pred
+        return f

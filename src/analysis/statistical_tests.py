@@ -7,7 +7,7 @@ Statistical testing engine for Generative Augmentation and Test-Time Adaptation:
 - Effect sizes: Cohen's d (parametric) and Cliff's Delta (non-parametric)
 - Multiple testing adjustment: Holm-Bonferroni & Benjamini-Hochberg (FDR)
 - Bayesian Evidence Factor (JZS BF10 approximation via BIC)
-- Automated publication-grade LaTeX and CSV table generation for IEEE TPAMI / NeurIPS
+- Automated publication-grade LaTeX and CSV table generation for Journal of Neural Engineering (JNE)
 """
 
 from typing import Dict, List, Tuple, Optional, Union

@@ -1,0 +1,56 @@
+\begin{thebibliography}{1}
+
+\bibitem{lotte2018review}
+Fabien Lotte, Laurent Bougrain, Andrzej Cichocki, Maureen Clerc, Marco Congedo,
+  Valerie Chouvatut, and Florian Yger.
+\newblock A review of classification algorithms for {EEG}-based brain--computer
+  interfaces: a 10 year update.
+\newblock {\em Journal of Neural Engineering}, 15(2):021005, 2018.
+
+\bibitem{saha2020progress}
+Sanjib Saha and Mathias Baumert.
+\newblock Progress in zero-calibration brain-computer interfaces: A
+  comprehensive review.
+\newblock {\em Frontiers in Neuroscience}, 14:578875, 2020.
+
+\bibitem{lawhern2018eegnet}
+Vernon~J Lawhern, Amelia~J Solon, Nicholas~R Waytowich, Stephen~M Gordon,
+  Chou~P Chou, and Brent~J Lance.
+\newblock {EEGNet}: a compact convolutional neural network for {EEG}-based
+  brain--computer interfaces.
+\newblock {\em Journal of Neural Engineering}, 15(5):056013, 2018.
+
+\bibitem{he2020transfer}
+He~He and Dongrui Wu.
+\newblock Transfer learning for brain-computer interfaces: A {Euclidean} space
+  data alignment approach.
+\newblock {\em IEEE Transactions on Biomedical Engineering}, 67(2):399--410,
+  2020.
+
+\bibitem{wang2020tent}
+Dequan Wang, Evan Shelhamer, Shaoteng Liu, Bruno Olshausen, and Trevor Darrell.
+\newblock {TENT}: Fully test-time adaptation by entropy minimization.
+\newblock In {\em International Conference on Learning Representations (ICLR)},
+  2021.
+
+\bibitem{zhang2022memo}
+Marvin Zhang, Sergey Levine, and Chelsea Finn.
+\newblock {MEMO}: Test-time robustness via marginal entropy minimization with
+  one test point.
+\newblock In {\em Advances in Neural Information Processing Systems (NeurIPS)},
+  volume~35, pages 38634--38647, 2022.
+
+\bibitem{ledoit2004well}
+Olivier Ledoit and Michael Wolf.
+\newblock A well-conditioned estimator for large-dimensional covariance
+  matrices.
+\newblock {\em Journal of Multivariate Analysis}, 88(2):365--411, 2004.
+
+\bibitem{barachant2012multiclass}
+Alexandre Barachant, St{\'e}phane Bonnet, Marco Congedo, and Christian Jutten.
+\newblock Multiclass brain-computer interface classification by {Riemannian}
+  geometry.
+\newblock {\em IEEE Transactions on Biomedical Engineering}, 59(4):920--928,
+  2012.
+
+\end{thebibliography}

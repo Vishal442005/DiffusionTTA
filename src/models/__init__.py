@@ -1,5 +1,5 @@
 """
-Model architectures, autoencoders, diffusion networks, and adapters for Paper 2.
+Model architectures, Riemannian resting encoders, latent diffusion, and BFT adapters for DiffusionTTA.
 """
 
 from src.models.bft_adapter import BFTAdapter, NeuroTransformBank, ReliabilityRanker
@@ -9,41 +9,29 @@ from src.models.latent_diffusion import (
     EEGLatentDiffusion,
     VectorQuantizer,
 )
-from src.models.lightning_module import (
-    DiffusionLightningModule,
-    EndToEndZeroCalibrationPipeline,
-    MoEClassifierLightningModule,
-    RestingStateLightningModule,
-)
-from src.models.moe_backbone import (
-    ChannelWiseMoE,
-    GlobalCoordinator,
-    SensorimotorSpecialist,
-    SpatialSpectralGating,
+from src.models.mi_encoder import (
+    EEGNetBaseline,
+    FBConformer,
+    ShallowConvNetBaseline,
 )
 from src.models.resting_state_encoder import (
     RestingStateEncoder,
-    SpatialCovarianceExtractor,
+    RiemannianCovarianceExtractor,
     SpectralFeatureExtractor,
 )
 
 __all__ = [
     "RestingStateEncoder",
     "SpectralFeatureExtractor",
-    "SpatialCovarianceExtractor",
+    "RiemannianCovarianceExtractor",
     "VectorQuantizer",
     "EEG_VQVAE",
     "ConditionalUNet1D",
     "EEGLatentDiffusion",
-    "SensorimotorSpecialist",
-    "GlobalCoordinator",
-    "SpatialSpectralGating",
-    "ChannelWiseMoE",
+    "FBConformer",
+    "EEGNetBaseline",
+    "ShallowConvNetBaseline",
     "NeuroTransformBank",
     "ReliabilityRanker",
     "BFTAdapter",
-    "RestingStateLightningModule",
-    "DiffusionLightningModule",
-    "MoEClassifierLightningModule",
-    "EndToEndZeroCalibrationPipeline",
 ]
